@@ -18,6 +18,7 @@ import {
   getAgentIcon,
 } from '../ui/council-state';
 import * as causeModule from '../analysis/pod-cause';
+import * as guidedModule from '../remediation/guided-fix';
 import * as fixModule from '../remediation/workload-fix';
 import * as analysisModule from '../analysis/analysis';
 import type { AnalysisOutput } from '../analysis/types';
@@ -191,6 +192,31 @@ describe('Phase 13: Live NDJSON Streaming UI Components', () => {
     } finally {
       app.unmount();
       for (const mock of [cause, prepare, preview, apply, refresh]) mock.mockRestore();
+    }
+  });
+
+  it('offers a guided fix without a known cause and applies it only after y', async () => {
+    const target = { kind: 'Pod', name: 'web', namespace: 'default', uid: 'u1' };
+    const prepare = vi.spyOn(guidedModule, 'prepareGuidedFix').mockResolvedValue({ target, context: 'local', summary: 'Secret/db does not exist',
+      prompt: 'Value for key', note: '', warning: 'Creates a Secret', current: 'Not found', suggested: 'hunter2', secret: true });
+    const preview = vi.spyOn(guidedModule, 'previewGuidedFix').mockResolvedValue({ input: 'hunter2', old: undefined, field: 'Secret/db', value: '••••••', destructive: false });
+    const apply = vi.spyOn(guidedModule, 'applyGuidedFix').mockResolvedValue({ verified: false, target });
+    const app = render(<AnalyzeDashboard initialOptions={{ namespace: 'default' }} initialResult={mockProblemResult} />,
+      { stdout: mockStdout as any, stdin: mockStdin as any, debug: true });
+    try {
+      await waitForFrame(mockStdout, '[a] Guided fix');
+      mockStdin.sendChar('a');
+      await waitForFrame(mockStdout, 'Value for key');
+      await app.waitUntilRenderFlush();
+      mockStdin.sendChar('\r');
+      await waitForFrame(mockStdout, 'Server dry run passed');
+      expect(apply).not.toHaveBeenCalled();
+      mockStdin.sendChar('y');
+      await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+      expect(mockStdout.frames.join('')).not.toContain('hunter2');
+    } finally {
+      app.unmount();
+      for (const mock of [prepare, preview, apply]) mock.mockRestore();
     }
   });
 

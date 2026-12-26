@@ -15,6 +15,8 @@ type Session = { client: KubernetesClientOptions; context: string; clusterId: st
 type Field = 'image' | 'resources/limits/memory' | 'readinessProbe/httpGet/path' | 'readinessProbe/httpGet/port';
 
 export class FixError extends Error {}
+/** This path cannot patch the resource, but a guided fix may. */
+export class UnsupportedFixError extends FixError {}
 export function fixMessage(error: unknown) {
   if (error instanceof FixError) return error.message;
   switch (Number(statusCode(error))) {
@@ -39,7 +41,7 @@ function controller(meta?: V1ObjectMeta) {
   const owners = refs.filter(r => r.controller);
   const owner = owners[0];
   if (owners.length !== 1 || !owner.uid || !owner.name || owner.apiVersion !== 'apps/v1') {
-    throw new FixError('No supported controller could be verified. Update the source manifest.');
+    throw new UnsupportedFixError('No supported controller could be verified. Update the source manifest.');
   }
   return owner;
 }
@@ -78,13 +80,13 @@ async function inspect(session: Session) {
     if (owner?.kind !== 'Deployment') throw new FixError('No owning Deployment. Update the ReplicaSet manifest.');
   }
   if (!owner) {
-    if (fault !== 'image') throw new FixError('This standalone Pod cannot be patched in place for that field. Update its source manifest.');
+    if (fault !== 'image') throw new UnsupportedFixError('This standalone Pod cannot be patched in place for that field. Update its source manifest.');
     const target: Target = { kind: 'Pod', name, uid, namespace };
     return { target, version: podVersion, containers: pod.spec!.containers, running };
   }
   const kind = owner.kind;
   if (kind !== 'Deployment' && kind !== 'StatefulSet' && kind !== 'DaemonSet') {
-    throw new FixError('This controller needs a manual manifest change.');
+    throw new UnsupportedFixError('This controller needs a manual manifest change.');
   }
   const target: Target = { kind, namespace, name: owner.name, uid: owner.uid };
   for (const ref of originalOwners) {
@@ -119,10 +121,10 @@ function matchesValue(container: V1Container, field: Field, value: string | numb
     parseK8sMemoryQuantity(actual) === parseK8sMemoryQuantity(value));
 }
 
-export async function prepareFix(output: AnalysisOutput, options: AnalysisOptions, cause: PodCause, signal: AbortSignal) {
+/** Bind a client to the exact cluster that was scanned. */
+export function fixClient(output: AnalysisOutput, options: AnalysisOptions, signal: AbortSignal) {
   const scope = output.scope;
-  if (scope?.runtime !== 'kubernetes' || !scope.context || !scope.clusterId || scope.clusterId === 'unverified' || !cause.uid || !cause.namespace ||
-      (scope.namespace && scope.namespace !== cause.namespace)) throw new FixError('Missing verified cluster scope.');
+  if (scope?.runtime !== 'kubernetes' || !scope.context || !scope.clusterId || scope.clusterId === 'unverified') throw new FixError('Missing verified cluster scope.');
   const client: KubernetesClientOptions = {
     kubeconfig: options.kubeconfig ?? getConfig().kubernetes?.kubeconfig, kubecontext: scope.context,
     clientSession: { signal, onResolve(identity) {
@@ -131,16 +133,24 @@ export async function prepareFix(output: AnalysisOutput, options: AnalysisOption
       }
     } },
   };
-  try { getKubeConfig(client); } catch { throw new FixError('Cannot verify the original cluster. Refresh your context.'); }
-  const session = { client, context: scope.context, clusterId: scope.clusterId, cause };
+  try { return { client, config: getKubeConfig(client), context: scope.context, clusterId: scope.clusterId }; }
+  catch { throw new FixError('Cannot verify the original cluster. Refresh your context.'); }
+}
+
+export async function prepareFix(output: AnalysisOutput, options: AnalysisOptions, cause: PodCause, signal: AbortSignal) {
+  if (!cause.uid || !cause.namespace || (output.scope?.runtime === 'kubernetes' && output.scope.namespace && output.scope.namespace !== cause.namespace)) {
+    throw new FixError('Missing verified cluster scope.');
+  }
+  const { client, context, clusterId } = fixClient(output, options, signal);
+  const session = { client, context, clusterId, cause };
   const live = await inspect(session);
   const index = live.containers.findIndex(c => c.name === cause.container);
   const template = live.containers[index];
   if (!template || template.image !== live.running.image) throw new FixError('The workload template has changed. Refresh the scan.');
   const memory = template.resources?.limits?.memory;
   const bytes = memory && parseK8sMemoryQuantity(memory);
-  if (cause.fault === 'memory' && !bytes) throw new FixError('No existing memory limit to raise. Check node pressure and application usage first.');
-  if (cause.fault === 'readiness' && !template.readinessProbe?.httpGet) throw new FixError('Only HTTP readiness probes support an in-place correction.');
+  if (cause.fault === 'memory' && !bytes) throw new UnsupportedFixError('No existing memory limit to raise. Check node pressure and application usage first.');
+  if (cause.fault === 'readiness' && !template.readinessProbe?.httpGet) throw new UnsupportedFixError('Only HTTP readiness probes support an in-place correction.');
   const suggested = cause.fault === 'memory' && bytes ? Math.ceil(bytes * 2 / 2 ** 20) + 'Mi' : '';
   const prompt = cause.fault === 'memory' ? 'New memory limit (Mi or Gi)' :
     cause.fault === 'image' ? 'Correct image including tag or digest' : 'Correct HTTP readiness path or numeric port';

@@ -1,6 +1,5 @@
-import type { FixDraft } from '../remediation/workload-fix';
 import { KeyHint } from './components/KeyHint';
-import { ApplyFix } from './components/ApplyFix';
+import { ApplyFix, type FixTarget } from './components/ApplyFix';
 import { podCause } from '../analysis/pod-cause';
 import { ScrollViewport } from './components/ScrollViewport';
 import { Shortcuts } from './components/ScreenChrome';
@@ -593,7 +592,7 @@ function AnalyzeDashboardView({
   const backendIndexRef = React.useRef(backendIndex);
   backendIndexRef.current = backendIndex;
 
-  async function refreshAfterFix(verified: boolean, message: string, target: FixDraft['target']) {
+  async function refreshAfterFix(verified: boolean, message: string, target: FixTarget) {
     const scope = result?.scope;
     if (scope?.runtime !== 'kubernetes') return;
     setModalMode('none');
@@ -706,10 +705,6 @@ function AnalyzeDashboardView({
     } else if (key.downArrow) {
       setSelectedIndex((i) => Math.min(Math.max(items.length - 1, 0), i + 1));
     } else if (input === 'a' && selectedItem) {
-      if (!cause) {
-        setActionMessage({ text: 'No verified patch for this finding. Select the affected Pod and container or run the council with c.', type: 'info' });
-        return;
-      }
       setActionMessage(null);
       setModalMode('fix');
     } else if ((input === 'e' || input === 'c') && selectedItem) {
@@ -795,9 +790,9 @@ function AnalyzeDashboardView({
         </Box>
       )}
 
-      {modalMode === 'fix' && result && cause && (
+      {modalMode === 'fix' && result && selectedItem && (
         <ScrollViewport expanded>
-          <ApplyFix output={result} options={options} cause={cause} close={() => setModalMode('none')} finish={refreshAfterFix} />
+          <ApplyFix output={result} options={options} cause={cause} failure={selectedItem.failure} close={() => setModalMode('none')} finish={refreshAfterFix} />
         </ScrollViewport>
       )}
 
@@ -833,7 +828,7 @@ function AnalyzeDashboardView({
           <Shortcuts items={[
             ...(expanded ? ['↑↓ Scroll', 'Esc Back'] : isLoading ? [] : isExplaining ? ['Enter Details']
               : selectedItem ? ['↑↓ Select', 'e Explain', 'c Council', 'Enter Details'] : ['r Refresh']),
-            ...(selectedItem && !isLoading && !isExplaining ? [cause ? 'a Apply fix' : 'a Check fixes'] : []),
+            ...(selectedItem && !isLoading && !isExplaining ? [cause ? 'a Apply fix' : 'a Guided fix'] : []),
             '? Keys', 'q Quit',
           ]} />
         </Box>

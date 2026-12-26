@@ -3,7 +3,9 @@ import { Box, Text, useInput, useWindowSize } from 'ink';
 import TextInput from 'ink-text-input';
 import type { AnalysisOptions, AnalysisOutput } from '../../analysis/types';
 import type { PodCause } from '../../analysis/pod-cause';
-import { applyAndVerify, fixMessage, prepareFix, previewFix, type FixDraft } from '../../remediation/workload-fix';
+import type { Failure } from '../../analyzers/types';
+import { applyAndVerify, fixMessage, prepareFix, previewFix, UnsupportedFixError } from '../../remediation/workload-fix';
+import { applyGuidedFix, prepareGuidedFix, previewGuidedFix } from '../../remediation/guided-fix';
 import { Spinner } from './Spinner';
 import { KeyHint } from './KeyHint';
 import { Stepper } from './Stepper';
@@ -24,18 +26,54 @@ function FixSteps({ current, failed }: { current: string; failed: boolean }) {
     errorSteps={failed ? [current] : []} />;
 }
 
+export type FixTarget = { kind: string; name: string; namespace: string; uid: string };
+type Review = { input: string; field: string; old?: string | number; value: string | number; destructive?: boolean };
+type Fix = {
+  summary: string; context: string; target: FixTarget; container?: string; warning: string; note: string;
+  current?: string; suggested: string; prompt: string; secret?: boolean;
+  preview: (input: string) => Promise<Review>;
+  apply: (input: string, progress: (message: string, stage: 'apply' | 'verify') => void) => Promise<{ verified: boolean; target: FixTarget }>;
+};
+
 interface Props {
   output: AnalysisOutput;
   options: AnalysisOptions;
-  cause: PodCause;
+  cause?: PodCause;
+  failure: Failure;
   close: () => void;
-  finish: (verified: boolean, message: string, target: FixDraft['target']) => void;
+  finish: (verified: boolean, message: string, target: FixTarget) => void;
 }
 
-export function ApplyFix({ output, options, cause, close, finish }: Props) {
-  const [draft, setDraft] = useState<FixDraft>();
+const NOTES = {
+  memory: 'Suggested limit is twice the current limit. Check capacity and usage before applying.',
+  image: 'Use a trusted image. A registry access failure may need credentials instead.',
+  readiness: 'Confirm the app serves this health endpoint before changing the probe.',
+};
+
+async function loadFix({ output, options, cause, failure }: Props, signal: AbortSignal): Promise<Fix> {
+  if (cause) {
+    try {
+      const draft = await prepareFix(output, options, cause, signal);
+      return {
+        ...draft, context: draft.session.context, summary: cause.summary, container: cause.container, note: NOTES[cause.fault],
+        warning: draft.target.kind === 'Pod' ? 'Changing the image restarts this container.'
+          : 'This updates the Pod template for all replicas and can trigger a rollout.',
+        preview: input => previewFix(draft, input),
+        apply: async (input, progress) => ({ verified: await applyAndVerify(draft, input, progress), target: draft.target }),
+      };
+    } catch (error) {
+      if (!(error instanceof UnsupportedFixError)) throw error;
+    }
+  }
+  const draft = await prepareGuidedFix(output, options, failure, signal);
+  return { ...draft, preview: input => previewGuidedFix(draft, input), apply: (input, progress) => applyGuidedFix(draft, input, progress) };
+}
+
+export function ApplyFix(props: Props) {
+  const { options, cause, failure, close, finish } = props;
+  const [draft, setDraft] = useState<Fix>();
   const [value, setValue] = useState('');
-  const [review, setReview] = useState<Awaited<ReturnType<typeof previewFix>>>();
+  const [review, setReview] = useState<Review>();
   const [busy, setBusy] = useState('Checking live resource and owner…');
   const [error, setError] = useState('');
   const [step, setStep] = useState('check');
@@ -43,7 +81,7 @@ export function ApplyFix({ output, options, cause, close, finish }: Props) {
   const [session] = useState(() => new AbortController());
   useEffect(() => {
     const signal = AbortSignal.any([session.signal, AbortSignal.timeout(300000), ...(options.signal ? [options.signal] : [])]);
-    prepareFix(output, options, cause, signal).then(result => {
+    loadFix(props, signal).then(result => {
       setDraft(result);
       setValue(result.suggested);
       setStep('change');
@@ -58,7 +96,7 @@ export function ApplyFix({ output, options, cause, close, finish }: Props) {
     setStep('review');
     setBusy('Checking the patch with Kubernetes (dry run)…');
     try {
-      setReview(await previewFix(draft, input.trim()));
+      setReview(await draft.preview(draft.secret ? input : input.trim()));
     } catch (e) {
       setStep('change');
       setError(fixMessage(e));
@@ -75,13 +113,13 @@ export function ApplyFix({ output, options, cause, close, finish }: Props) {
     locked.current = true;
     setStep('apply');
     setBusy('Rechecking resource identity…');
-    applyAndVerify(draft, review.input, (message, stage) => {
+    draft.apply(review.input, (message, stage) => {
       setBusy(message);
       setStep(stage);
-    }).then(verified => {
-      const target = draft.target.kind + '/' + draft.target.name;
-      finish(verified, verified ? 'Resolved · ' + target + ' is ready and passed the rescan.'
-        : 'Patch accepted · ' + target + ' has not passed verification. Check the refreshed findings.', draft.target);
+    }).then(({ verified, target: applied }) => {
+      const target = applied.kind + '/' + applied.name;
+      finish(verified, verified ? 'Resolved · ' + target + ' passed the rescan.'
+        : 'Patch accepted · ' + target + ' has not passed verification. Check the refreshed findings.', applied);
     }).catch(e => finish(false, 'Resolution unverified. ' + fixMessage(e), draft.target));
   });
 
@@ -89,26 +127,23 @@ export function ApplyFix({ output, options, cause, close, finish }: Props) {
     <Box flexDirection="column" marginTop={1}>
       <Text bold color="cyan">Apply fix</Text>
       <FixSteps current={step} failed={Boolean(error)} />
-      <Text>{cause.summary}</Text>
+      <Text>{draft?.summary ?? cause?.summary ?? failure.text}</Text>
       {draft && <>
-        <Text>Context <Text bold>{draft.session.context}</Text> · Namespace <Text bold>{draft.target.namespace}</Text></Text>
-        <Text>Target <Text bold>{draft.target.kind}/{draft.target.name}</Text> · Container {cause.container}</Text>
-        <Text color="yellow">{draft.target.kind === 'Pod' ? 'Changing the image restarts this container.'
-          : 'This updates the Pod template for all replicas and can trigger a rollout.'}</Text>
-        {cause.fault === 'memory' && <Text dimColor>Suggested limit is twice the current limit. Check capacity and usage before applying.</Text>}
-        {cause.fault === 'image' && <Text dimColor>Use a trusted image. A registry access failure may need credentials instead.</Text>}
-        {cause.fault === 'readiness' && <Text dimColor>Confirm the app serves this health endpoint before changing the probe.</Text>}
+        <Text>Context <Text bold>{draft.context}</Text>{draft.target.namespace && <> · Namespace <Text bold>{draft.target.namespace}</Text></>}</Text>
+        <Text>Target <Text bold>{draft.target.kind}/{draft.target.name}</Text>{draft.container && ' · Container ' + draft.container}</Text>
+        <Text color="yellow">{draft.warning}</Text>
+        <Text dimColor>{draft.note}</Text>
       </>}
       {error && <Text color="red">{error}</Text>}
       {busy ? <Text color="cyan"><Spinner /> {busy}</Text> : review ? <>
         <Text color="green">Server dry run passed</Text>
         <Text>PATCH {review.field}  {review.old ?? '(unset)'} → <Text bold>{review.value}</Text></Text>
-        <Text bold color="yellow">Apply this change to the live cluster?</Text>
+        <Text bold color={review.destructive ? 'red' : 'yellow'}>{review.destructive ? 'Delete and recreate this Pod?' : 'Apply this change to the live cluster?'}</Text>
         <KeyHint keys={[{ key: 'y', label: 'Apply' }, { key: 'n/Esc', label: 'Cancel' }]} />
       </> : draft ? <>
         <Text>Current value  {draft.current}</Text>
         <Text>{draft.prompt}</Text>
-        <Box><Text color="cyan">› </Text><TextInput value={value} onChange={setValue} onSubmit={preview} /></Box>
+        <Box><Text color="cyan">› </Text><TextInput value={value} onChange={setValue} onSubmit={preview} mask={draft.secret ? '*' : undefined} /></Box>
         <KeyHint keys={[{ key: 'Enter', label: 'Review patch' }, { key: 'Esc', label: 'Cancel' }]} />
       </> : <KeyHint keys={[{ key: 'Esc', label: 'Back' }]} />}
     </Box>
