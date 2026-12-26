@@ -257,6 +257,12 @@ JSON reports include `mode` and `coverage.status`. Check coverage before interpr
 
 For an explicit council scan, Node sends the visible findings and brokers reads of their retained evidence. Python evaluates structured rules before loading Ollama. Unresolved incidents use the selected Ollama endpoint, bounded specialist investigations and a validator. Reports cite the original observation IDs. If the council fails, the scan keeps its findings and labels the local heuristic or raw-summary fallback.
 
+### Reviewed fixes in Analyze
+
+In the `kdm analyze` dashboard, press `a` on a finding tied to a live Kubernetes resource. KDM suggests a value when it knows one and otherwise asks for it, checks the exact change with a server dry run, and writes only after you press `y`. It can correct images, memory limits, readiness probes, resource requests, commands and environment variables, create a missing Secret or ConfigMap, or change one field such as `spec.selector.app=web`.
+
+Standalone Pods cannot be edited in place for most fields. KDM warns you, then deletes and recreates the Pod.
+
 ### Approved Deployment remediation
 
 `kdm remediate` is an opt-in terminal workflow requiring Python 3 and kubectl. Use it when a Deployment is deliberately paused, has pending replica updates, and the operator has decided to continue the rollout.
@@ -275,7 +281,7 @@ To stop further rollout progress, use the UID and generation returned by the res
 kdm remediate restore-pause api --context staging -n demo --after-uid <uid> --after-generation <generation>
 ```
 
-Restoring the pause affects future rollout activity. Pods already replaced retain their new template. Each run prints the path of its private JSONL audit under `~/.kdm/remediation/`. The CLI is the only entry point for these writes. Analyze, chat, HTTP and MCP continue to expose diagnostic operations.
+Restoring the pause affects future rollout activity. Pods already replaced retain their new template. Each run prints the path of its private JSONL audit under `~/.kdm/remediation/`. The CLI is the only entry point for this workflow. Chat, HTTP and MCP continue to expose diagnostic operations.
 
 ![KDM Approved Deployment Remediation Demo](docs/assets/demos/08-remediation.gif)
 
