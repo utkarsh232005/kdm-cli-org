@@ -1,3 +1,4 @@
+import { checkDashboardUpdate, installUpdate, restartDashboard, UpdateRolledBack } from '../utils/self-update';
 import { program } from 'commander';
 import chalk from 'chalk';
 import { checkDockerConnection } from '../docker/client';
@@ -123,9 +124,15 @@ async function runNonInteractiveSummary(): Promise<void> {
  */
 async function launchInteractiveDashboard(): Promise<void> {
   process.stdout.write('\x1Bc');
+  let requestedVersion: string | undefined;
   const instance = render(
     React.createElement(InitialDashboard, {
       version: VERSION,
+      checkUpdate: updatesEnabled() ? checkDashboardUpdate : undefined,
+      onUpdate: (version: string) => {
+        requestedVersion = version;
+        instance.unmount();
+      },
       onExit: () => {
         instance.unmount();
         process.exit(0);
@@ -134,6 +141,26 @@ async function launchInteractiveDashboard(): Promise<void> {
     { alternateScreen: true }
   );
   await instance.waitUntilExit();
+  if (!requestedVersion) return;
+  console.log(`Installing KDM v${requestedVersion} from npm…`);
+  let entry: string;
+  try {
+    entry = await installUpdate(requestedVersion);
+  } catch (error) {
+    const { code, path } = error as NodeJS.ErrnoException;
+    if (error instanceof UpdateRolledBack) console.error(error.message);
+    else if (code === 'EEXIST') console.error('Another KDM update may be running. If not, delete ' + path + ' and try again.');
+    else console.error(`Update failed. Check npm access, permissions and Node compatibility. Retry with npm install -g kdm-cli@${requestedVersion}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log('Update verified. Restarting KDM…');
+  try {
+    process.exitCode = await restartDashboard(entry);
+  } catch {
+    console.error('Restart failed. Run kdm to reopen the dashboard.');
+    process.exitCode = 1;
+  }
 }
 
 const run = async () => {

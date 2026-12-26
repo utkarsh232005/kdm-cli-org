@@ -128,6 +128,48 @@ describe('InitialDashboard', () => {
     }
   });
 
+  it.each(['y', 'n', 'enter'])('only installs a dashboard update after confirmation (%s)', async key => {
+    const onUpdate = vi.fn();
+    const app = renderDashboard({
+      checkUpdate: async () => ({ version: '4.1.2', canInstall: true }),
+      onUpdate,
+    });
+    try {
+      await waitForFrame(mockStdout, 'v4.1.2 available');
+      mockStdin.sendChar('i');
+      await waitForFrame(mockStdout, 'Install and restart');
+      expect(onUpdate).not.toHaveBeenCalled();
+      if (key === 'enter') mockStdin.sendKey('enter');
+      else mockStdin.sendChar(key);
+      if (key === 'y') {
+        await vi.waitFor(() => expect(onUpdate).toHaveBeenCalledWith('4.1.2'));
+      } else {
+        await vi.waitFor(() => expect(mockStdout.frames.at(-1)).toContain('Main actions'));
+        expect(mockStdout.frames.at(-1)).not.toContain('v4.1.2 available');
+        expect(onUpdate).not.toHaveBeenCalled();
+      }
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('explains how to update a copy that KDM cannot replace', async () => {
+    const onUpdate = vi.fn();
+    const app = renderDashboard({ checkUpdate: async () => ({ version: '4.1.2', canInstall: false }), onUpdate });
+    try {
+      await waitForFrame(mockStdout, 'v4.1.2 available');
+      mockStdin.sendChar('i');
+      await waitForFrame(mockStdout, 'npx kdm-cli@4.1.2');
+      mockStdin.sendChar('y');
+      await sleep(50);
+      mockStdin.sendKey('enter');
+      await vi.waitFor(() => expect(mockStdout.frames.at(-1)).toContain('Main actions'));
+      expect(onUpdate).not.toHaveBeenCalled();
+    } finally {
+      app.unmount();
+    }
+  });
+
   it('renders banner, version, connection status, and command list', async () => {
     const { unmount } = renderDashboard();
 

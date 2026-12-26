@@ -1,3 +1,5 @@
+import type { UpdateOffer } from '../utils/self-update';
+import { Confirm } from './components/Confirm';
 import { Shortcuts } from './components/ScreenChrome';
 import { withScreenRecovery } from './components/ScreenBoundary';
 import React, { useState, useEffect, useCallback } from 'react';
@@ -67,6 +69,8 @@ export interface MenuAction {
  */
 export interface InitialDashboardProps {
   version: string;
+  checkUpdate?: (installed: string, signal: AbortSignal) => Promise<UpdateOffer | undefined>;
+  onUpdate?: (version: string) => void;
   onSelect?: (args: string[]) => void;
   onExit?: () => void;
   initialDocker?: DockerSummary;
@@ -314,6 +318,8 @@ function handleMenuKeyInput(
  */
 const InitialDashboardView: React.FC<InitialDashboardProps> = ({
   version,
+  checkUpdate,
+  onUpdate,
   onSelect,
   onExit,
   initialDocker,
@@ -323,6 +329,22 @@ const InitialDashboardView: React.FC<InitialDashboardProps> = ({
 }) => {
   const [activeScreen, setActiveScreen] = useState<string>(initialScreen);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [update, setUpdate] = useState<UpdateOffer>();
+  const [confirmUpdate, setConfirmUpdate] = useState(false);
+  useEffect(() => {
+    if (!checkUpdate) return;
+    const controller = new AbortController();
+    void checkUpdate(version, controller.signal).then(offer => {
+      if (!controller.signal.aborted) setUpdate(offer);
+    }).catch(() => { /* An unavailable registry is non-fatal. */ });
+    return () => controller.abort();
+  }, [checkUpdate, version]);
+
+  const dismissUpdate = () => {
+    setConfirmUpdate(false);
+    setUpdate(undefined);
+  };
+
   const [more, setMore] = useState(false);
   const { columns, rows } = useWindowSize();
   const items = more ? moreActions : primaryActions;
@@ -359,6 +381,19 @@ const InitialDashboardView: React.FC<InitialDashboardProps> = ({
 
   useInput((input, key) => {
     if (activeScreen === 'home') {
+      if (confirmUpdate && update) {
+        // Confirm answers the question itself. This only leaves the notice for copies KDM cannot update.
+        if (!update.canInstall && (key.escape || key.return)) dismissUpdate();
+        return;
+      }
+      if (update && input === 'i') {
+        setConfirmUpdate(true);
+        return;
+      }
+      if (update && input === 'x') {
+        setUpdate(undefined);
+        return;
+      }
       if (input === 't' || (more && key.escape)) {
         setMore(!more);
         setSelectedIndex(0);
@@ -385,6 +420,22 @@ const InitialDashboardView: React.FC<InitialDashboardProps> = ({
     );
   }
 
+  if (confirmUpdate && update) {
+    return (
+      <Box flexDirection="column" paddingX={1}>
+        <Text bold color="cyan">KDM update  v{version} → v{update.version}</Text>
+        {update.canInstall ? <>
+          <Text>This installs kdm-cli@{update.version} globally from npm and restarts KDM.</Text>
+          <Confirm message="Install and restart?" onConfirm={() => onUpdate?.(update.version)} onCancel={dismissUpdate} />
+        </> : <>
+          <Text>Automatic installation requires a global npm copy of KDM.</Text>
+          <Text>For a one-time launch, run npx kdm-cli@{update.version}</Text>
+          <Shortcuts items={['Esc Back']} />
+        </>}
+      </Box>
+    );
+  }
+
   return (
     <Box flexDirection="column" paddingX={1}>
       <Text bold color="cyan" wrap="truncate-end">KDM{columns >= 52 ? ' · Kubernetes & Docker Monitor' : ''} v{version}</Text>
@@ -395,6 +446,7 @@ const InitialDashboardView: React.FC<InitialDashboardProps> = ({
           {more && <Text dimColor>  ·  Minikube: {minikube?.unknown ? 'unknown' : minikube?.running ? 'running' : minikube?.installed ? 'stopped' : 'unavailable'}</Text>}
         </>}
       </Text>
+      {update && <Text color="yellow">v{update.version} available  ·  i Update  ·  x Later</Text>}
       <Box flexDirection="column" marginTop={rows >= 16 ? 1 : 0}>
         <Text bold>{more ? 'More tools' : 'Main actions'}</Text>
         {items.map((item, i) => (
@@ -404,7 +456,7 @@ const InitialDashboardView: React.FC<InitialDashboardProps> = ({
           </Text>
         ))}
       </Box>
-      {columns < 74 && rows >= 15 && <Text wrap="truncate-end" dimColor>{items[selectedIndex].description}</Text>}
+      {columns < 74 && rows >= 15 && !update && <Text wrap="truncate-end" dimColor>{items[selectedIndex].description}</Text>}
       <Shortcuts items={['↑↓ Select', 'Enter Open', more ? 't Main actions' : 't More tools', 'r Refresh', '? Help', 'q Quit']} />
     </Box>
   );
